@@ -72,7 +72,7 @@ import { freemem, tmpdir } from "node:os";
 import { resolve, dirname, join, basename } from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { loadProducer } from "../utils/producer.js";
-import { outsideAssetsAllowed } from "../utils/receivedRender.js";
+import { outsideAssetsAllowedOrWarn } from "../utils/renderOutsideFiles.js";
 import { c } from "../ui/colors.js";
 import { desktopHint } from "../utils/desktopApp.js";
 import {
@@ -155,6 +155,7 @@ import {
   runPostRenderStepAsync,
 } from "../utils/render-success-state.js";
 import type { ProducerLogger, RenderJob, RenderPerfSummary } from "@hyperframes/producer";
+import { renderInfoLineShown, renderLogLevel, requestTraceLogs } from "../utils/traceLogs.js";
 import { recordFailure } from "../utils/jsonError.js";
 import {
   EXTRACT_CACHE_DIR_DISABLED_ALIASES,
@@ -364,8 +365,8 @@ export default defineCommand({
     "refuse-outside-files": {
       type: "boolean",
       description:
-        "Leave out every file the project references from outside its folder. A --docker render passes it " +
-        "into the container when the received-files rule refuses those files on the host.",
+        "Leave out every file the project references from outside its folder. A --docker render always " +
+        "passes it into the container.",
       default: false,
       hidden: true,
     },
@@ -418,7 +419,7 @@ export default defineCommand({
     resolution: {
       type: "string",
       description:
-        "Output resolution preset: landscape (1920x1080), portrait (1080x1920), landscape-4k (3840x2160), portrait-4k (2160x3840), square (1080x1080), square-4k (2160x2160), landscape-1440p (2560x1440), portrait-1440p (1440x2560), square-1440p (1440x1440). Aliases: 1080p, 4k, uhd, 1440p, qhd, 1080p-square, square-1080p, 4k-square, 1440p-portrait, 1440p-square. The composition is unchanged — Chrome renders at higher DPR (deviceScaleFactor) so the captured screenshot lands at the requested dimensions. Aspect ratio must match the composition; upscaling requires an integer multiple. Not yet supported with --hdr.",
+        "Output resolution preset: landscape (1920x1080), portrait (1080x1920), landscape-4k (3840x2160), portrait-4k (2160x3840), square (1080x1080), square-4k (2160x2160), landscape-1440p (2560x1440), portrait-1440p (1440x2560), square-1440p (1440x1440). Aliases: 1080p, 4k, uhd, 1440p, qhd, 1080p-square, square-1080p, 4k-square, 1440p-portrait, 1440p-square. The composition is unchanged — Chrome renders at higher DPR (deviceScaleFactor) so the captured screenshot lands at the requested dimensions. Aspect ratio must match the composition; any scale works (1080p to 1440p is 4/3). Not yet supported with --hdr.",
     },
     "page-side-compositing": {
       type: "boolean",
@@ -885,20 +886,13 @@ async function registerRenderOutputOrWarn(projectDir: string, outputPath: string
   );
 }
 
-function outsideAssetsAllowedOrWarn(projectDir: string, entryFile: string | undefined): boolean {
-  return outsideAssetsAllowed(projectDir, entryFile, (line) => console.warn(c.warn(`  ${line}`)));
-}
-
 /**
- * The render options passed into the container. The received-files rule is
- * decided here on the host, because the container mounts only the project and
- * cannot see a record in a folder above it. A container CLI without
- * --refuse-outside-files rejects it as an unknown flag and does not render.
+ * The render options passed into the container. The container mounts only the
+ * project and the output folder, so the only outside files it could copy are
+ * in the output folder: it always gets --refuse-outside-files. A container CLI
+ * without that flag rejects it as an unknown flag and does not render.
  */
-export function dockerRenderOptions(
-  projectDir: string,
-  options: RenderOptions,
-): DockerRenderOptions {
+export function dockerRenderOptions(options: RenderOptions): DockerRenderOptions {
   return {
     fps: options.fps,
     quality: options.quality,
@@ -931,8 +925,7 @@ export function dockerRenderOptions(
     pageNavigationTimeoutMs: options.pageNavigationTimeoutMs,
     protocolTimeoutMs: options.protocolTimeout,
     playerReadyTimeoutMs: options.playerReadyTimeout,
-    refuseOutsideFiles:
-      options.refuseOutsideFiles ?? !outsideAssetsAllowedOrWarn(projectDir, options.entryFile),
+    refuseOutsideFiles: true,
   };
 }
 
@@ -974,7 +967,7 @@ export async function renderDocker(
     outputFilename,
     platform,
     hostStdoutIsTty: process.stdout.isTTY === true,
-    options: dockerRenderOptions(projectDir, options),
+    options: dockerRenderOptions(options),
   });
 
   if (!options.quiet) {
@@ -1203,7 +1196,7 @@ async function executeLocalRender(
   const producer = await loadProducer();
   const allowOutsideProjectAssets =
     options.refuseOutsideFiles === undefined
-      ? outsideAssetsAllowedOrWarn(projectDir, options.entryFile)
+      ? outsideAssetsAllowedOrWarn(projectDir, options.entryFile, options.includeOutsideScripts)
       : !options.refuseOutsideFiles;
   const includeOutsideScripts = options.includeOutsideScripts === true;
   const deParallelRouterActive =
@@ -1215,9 +1208,9 @@ async function executeLocalRender(
 
   const startTime = Date.now();
   const cpu = startRenderCpuSampler();
+  requestTraceLogs({ debug: options.debug });
   const logger = createRenderTelemetryLogger(
-    producer.createConsoleLogger?.(options.debug ? "debug" : options.quiet ? "warn" : "info") ??
-      createNoopProducerLogger(),
+    producer.createConsoleLogger?.(renderLogLevel(options)) ?? createNoopProducerLogger(),
   );
 
   const engineConfig = producer.resolveConfig({
@@ -1303,16 +1296,13 @@ async function executeLocalRender(
     );
   } catch (error: unknown) {
     maybeConsumeDeParallelRouterTrial(deParallelRouterActive, job, options.quiet);
-    // The render container sets `ENV CONTAINER=true`; suggesting `--docker`
-    // from inside it is a misdirection (heygen-com/hyperframes#3370).
-    const inContainer = process.env.CONTAINER === "true";
     handleRenderError(
       error,
       options,
       startTime,
       cpu,
       false,
-      inContainer ? "" : "Try --docker for containerized rendering",
+      localRenderFailureHint(cancellation.signal.aborted),
       job.failedStage,
       job,
     );
@@ -1371,7 +1361,7 @@ async function executeLocalRender(
   }
   if (options.exitAfterComplete && !options.embedded) scheduleCliExit();
   const durationMs = job.perfSummary
-    ? Math.round(job.perfSummary.compositionDurationSeconds * 1000)
+    ? Math.round(renderedDurationSeconds(job.perfSummary) * 1000)
     : undefined;
   const outcome =
     job.outcome === "completed_with_warnings" ? "completed_with_warnings" : "completed";
@@ -1484,7 +1474,7 @@ function createRenderTelemetryLogger(base: ProducerLogger): ProducerLogger {
       trackRenderTraceFromLog(message, meta);
     },
     info(message, meta) {
-      base.info(message, meta);
+      if (renderInfoLineShown(message)) base.info(message, meta);
       trackRenderTraceFromLog(message, meta);
     },
     debug(message, meta) {
@@ -1909,6 +1899,13 @@ export function chromeLaunchFailure(
     : null;
 }
 
+// A cancelled render has nothing to retry in a container, and inside the render
+// container (`ENV CONTAINER=true`) the hint misleads (heygen-com/hyperframes#3370).
+function localRenderFailureHint(cancelled: boolean): string {
+  if (cancelled || process.env.CONTAINER === "true") return "";
+  return "Try --docker for containerized rendering";
+}
+
 function handleRenderError(
   error: unknown,
   options: RenderOptions,
@@ -2140,6 +2137,15 @@ export function wantsDesktopHint(options: Pick<RenderOptions, "desktopHint">): b
   return options.desktopHint !== false;
 }
 
+/** Length of what was rendered: the --start/--end range when one was given, not the whole film. */
+export function renderedDurationSeconds(
+  perf: Pick<RenderPerfSummary, "totalFrames" | "fps" | "compositionDurationSeconds">,
+): number {
+  return perf.fps > 0 && perf.totalFrames > 0
+    ? perf.totalFrames / perf.fps
+    : perf.compositionDurationSeconds;
+}
+
 function printRenderComplete(input: {
   outputPath: string;
   projectDir: string;
@@ -2156,7 +2162,7 @@ function printRenderComplete(input: {
   const { fileSize, isDirectory } = readOutputFootprint(outputPath);
   const detail = formatRenderSummaryDetail({
     elapsedMs,
-    outputDurationSeconds: perf?.compositionDurationSeconds,
+    outputDurationSeconds: perf ? renderedDurationSeconds(perf) : undefined,
     isDirectory,
     frameCount: perf?.totalFrames,
     playlistDirectory: input.format === "hls",

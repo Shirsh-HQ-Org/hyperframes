@@ -26,6 +26,9 @@ describe("deletedNotice", () => {
     const undo = keyHint("undo");
     expect(deletedNotice("Title", 1)).toBe(`Deleted Title. Undo (${undo}) restores it.`);
     expect(deletedNotice("3 clips", 3)).toBe(`Deleted 3 clips. Undo (${undo}) restores them.`);
+    expect(deletedNotice("Title", 1, true)).toBe(
+      `Deleted Title. Ripple closed the gap. Undo (${undo}) restores it.`,
+    );
     expect(undo).not.toBe("");
   });
 });
@@ -271,16 +274,16 @@ describe("historyTooltipLabel", () => {
   // A disabled control gets no pointer events, so its tooltip cannot be opened
   // to read. The wording is checked here instead of through the DOM.
   it("names the action that would be undone", () => {
-    expect(historyTooltipLabel("undo", "Move layer")).toMatch(/^Undo Move layer \(.+\)$/);
+    expect(historyTooltipLabel("undo", "Move layer")).toBe("Undo Move layer");
   });
 
   it("names the action that would be redone", () => {
-    expect(historyTooltipLabel("redo", "Move layer")).toMatch(/^Redo Move layer \(.+\)$/);
+    expect(historyTooltipLabel("redo", "Move layer")).toBe("Redo Move layer");
   });
 
-  it("keeps the shortcut when the history is empty", () => {
-    expect(historyTooltipLabel("undo", undefined)).toMatch(/^Undo \(.+\)$/);
-    expect(historyTooltipLabel("redo", null)).toMatch(/^Redo \(.+\)$/);
+  it("is just the verb when the history is empty", () => {
+    expect(historyTooltipLabel("undo", undefined)).toBe("Undo");
+    expect(historyTooltipLabel("redo", null)).toBe("Redo");
   });
 });
 
